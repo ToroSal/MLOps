@@ -45,7 +45,50 @@ def _get_param_grid(cfg: Dict[str, Any], algorithm: str) -> Iterable[Dict[str, A
     return ParameterGrid(grid_spec)
 
 
-def run_grid_search(config_path: Path, output_dir: Path, algorithms: Sequence[str] | None = None) -> Path:
+def _disable_tracking(cfg: ModelConfig) -> ModelConfig:
+    """Devuelve una copia de la configuración sin tracking (MLflow/registry)."""
+    return replace(cfg, mlflow_enabled=False, model_registry_dir=None)
+
+
+def _build_run_name(base_name: str | None, algorithm: str) -> str:
+    prefix = base_name or "grid_search"
+    return f"{prefix}_{algorithm}_best"
+
+
+def _register_best_models(
+    config: ModelConfig,
+    best_records: List[Dict[str, Any]],
+    run_name: str | None = None,
+) -> List[Dict[str, Any]]:
+    """Reentrena y registra los mejores modelos por algoritmo."""
+    persisted: List[Dict[str, Any]] = []
+    for record in best_records:
+        algorithm = record["algorithm"]
+        params = record["params"]
+        cfg = replace(
+            config,
+            algorithm=algorithm,
+            algorithm_params=params,
+            mlflow_run_name=_build_run_name(run_name or config.mlflow_run_name, algorithm),
+        )
+        trainer = ModelTrainer(cfg)
+        result = trainer.run()
+        enriched = {**record}
+        enriched["model_artifact"] = result.artifacts.get("model_artifact_path")
+        enriched["registry_entry"] = result.artifacts.get("model_registry_entry")
+        enriched["registry_latest"] = result.artifacts.get("model_registry_latest")
+        enriched["mlflow_run_id"] = result.mlflow_run_id
+        enriched["mlflow_experiment_id"] = result.mlflow_experiment_id
+        persisted.append(enriched)
+    return persisted
+
+
+def run_grid_search(
+    config_path: Path,
+    output_dir: Path,
+    algorithms: Sequence[str] | None = None,
+    register_best: bool = True,
+) -> Path:
     params = _load_params(config_path)
     project_root = config_path.resolve().parent.parent
     base_config = ModelConfig.from_params(params, project_root=project_root)
@@ -59,21 +102,18 @@ def run_grid_search(config_path: Path, output_dir: Path, algorithms: Sequence[st
         grid = _get_param_grid(params, algorithm)
         for combo in grid:
             combo_dict = dict(combo)
-            trial_cfg = replace(base_config, algorithm=algorithm, algorithm_params=combo_dict)
+            trial_cfg = replace(_disable_tracking(base_config), algorithm=algorithm, algorithm_params=combo_dict)
             trainer = ModelTrainer(trial_cfg)
             result = trainer.run()
             metric_value = result.metrics.get(scoring)
-            rows.append(
-                {
-                    "algorithm": algorithm,
-                    "params": combo_dict,
-                    "metrics": result.metrics,
-                    "scoring": scoring,
-                    "score": float(metric_value) if metric_value is not None else float("nan"),
-                    "model_artifact": result.artifacts.get("model_artifact_path"),
-                    "registry_latest": result.artifacts.get("model_registry_latest"),
-                }
-            )
+            entry = {
+                "algorithm": algorithm,
+                "params": combo_dict,
+                "metrics": result.metrics,
+                "scoring": scoring,
+                "score": float(metric_value) if metric_value is not None else float("nan"),
+            }
+            rows.append(entry)
 
     df = pd.DataFrame(rows)
     if df.empty:
@@ -88,6 +128,21 @@ def run_grid_search(config_path: Path, output_dir: Path, algorithms: Sequence[st
     best_entry = df.iloc[0].to_dict()
     summary_path = output_dir / "best_model.json"
     summary_path.write_text(json.dumps(best_entry, indent=2))
+
+    best_by_algorithm = (
+        df.sort_values("score", ascending=False)
+        .groupby("algorithm", as_index=False)
+        .first()
+        .to_dict(orient="records")
+    )
+    best_by_path = output_dir / "best_by_algorithm.json"
+    best_by_path.write_text(json.dumps(best_by_algorithm, indent=2))
+
+    if register_best and best_by_algorithm:
+        persisted = _register_best_models(base_config, best_by_algorithm, run_name=base_config.mlflow_run_name)
+        persisted_path = output_dir / "best_by_algorithm_registered.json"
+        persisted_path.write_text(json.dumps(persisted, indent=2))
+
     return summary_path
 
 
@@ -101,6 +156,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Lista opcional de algoritmos a probar (logreg, rf, gb, svc, knn, ...).",
     )
+    parser.add_argument(
+        "--no-register-best",
+        dest="register_best",
+        action="store_false",
+        help="Si se especifica, no reentrena ni registra los mejores modelos por algoritmo.",
+    )
+    parser.set_defaults(register_best=True)
     return parser.parse_args(argv)
 
 
@@ -109,7 +171,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     config_path = Path(args.config).resolve()
     output_dir = Path(args.output_dir)
     try:
-        best_path = run_grid_search(config_path, output_dir, args.algorithms)
+        best_path = run_grid_search(
+            config_path,
+            output_dir,
+            algorithms=args.algorithms,
+            register_best=args.register_best,
+        )
     except Exception as exc:  # pragma: no cover - CLI guard
         print(f"[ERROR] {exc}")
         return 1

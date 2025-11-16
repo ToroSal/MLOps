@@ -46,6 +46,7 @@ class PredictionResponse(BaseModel):
     probabilities: Optional[List[float]] = None
     feature_names: List[str]
     reference_metrics: Dict[str, float]
+    interpretations: List[str]
 
 
 class ModelServiceState:
@@ -129,6 +130,17 @@ def _build_feature_frame(records: List[Dict[str, Any]], feature_names: List[str]
     return numeric.fillna(fill_value)
 
 
+def _interpret_prediction(pred: int, prob: Optional[float]) -> str:
+    if prob is not None:
+        percentage = f"{prob * 100:.1f}%"
+        if pred >= 1:
+            return f"Alta probabilidad de contar con póliza caravan (confianza {percentage})."
+        return f"Baja probabilidad de póliza caravan (confianza {percentage})."
+    if pred >= 1:
+        return "Alta probabilidad de contar con póliza caravan."
+    return "Baja probabilidad de póliza caravan."
+
+
 @app.get("/health")
 def healthcheck() -> Dict[str, Any]:
     metadata = state.metadata
@@ -158,6 +170,7 @@ def predict(payload: PredictionRequest) -> PredictionResponse:
     features = _build_feature_frame(payload.records, feature_names)
 
     predictions = pipeline.predict(features)
+    pred_list = predictions.tolist()
     probabilities: Optional[List[float]] = None
     if payload.return_probabilities and hasattr(pipeline, "predict_proba"):
         raw = pipeline.predict_proba(features)
@@ -169,11 +182,21 @@ def predict(payload: PredictionRequest) -> PredictionResponse:
         else:
             probabilities = list(raw)
 
+    interpretations: List[str] = []
+    if probabilities is not None:
+        for pred_value, prob_value in zip(pred_list, probabilities):
+            prob_number = float(prob_value) if prob_value is not None else None
+            interpretations.append(_interpret_prediction(int(pred_value), prob_number))
+    else:
+        for pred_value in pred_list:
+            interpretations.append(_interpret_prediction(int(pred_value), None))
+
     return PredictionResponse(
         model_version=str(metadata.get("version")),
         algorithm=str(metadata.get("algorithm")),
-        predictions=[int(v) for v in predictions.tolist()],
+        predictions=[int(v) for v in pred_list],
         probabilities=probabilities,
         feature_names=feature_names,
         reference_metrics=metadata.get("metrics", {}),
+        interpretations=interpretations,
     )
